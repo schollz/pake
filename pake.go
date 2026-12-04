@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"math/big"
 
 	"filippo.io/edwards25519"
@@ -88,6 +89,34 @@ func normalizeScalar(k []byte) []byte {
 		copy(key[32-len(k):], k)
 	}
 	return key
+}
+
+// randomSecret samples a nonzero scalar uniformly below the base point order.
+// In particular, P-384 and P-521 must not be restricted to 256-bit secrets.
+func randomSecret(curve EllipticCurve, entropy io.Reader) ([]byte, error) {
+	var order *big.Int
+	switch c := curve.(type) {
+	case elliptic.Curve:
+		order = c.Params().N
+	case *siec.SIEC255Params:
+		order = c.Params().N
+	case *Edwards25519Curve:
+		// Preserve the existing Edwards scalar clamping and wire semantics.
+		secret := make([]byte, 32)
+		_, err := io.ReadFull(entropy, secret)
+		return secret, err
+	default:
+		return nil, errors.New("unsupported scalar group")
+	}
+	for {
+		scalar, err := rand.Int(entropy, order)
+		if err != nil {
+			return nil, err
+		}
+		if scalar.Sign() != 0 {
+			return scalar.FillBytes(make([]byte, (order.BitLen()+7)/8)), nil
+		}
+	}
 }
 
 // ed25519PointFromBigInts converts big.Int coordinates back to Edwards25519 point bytes
@@ -267,8 +296,7 @@ func initCurveWithOptions(pw []byte, role int, curve string, idA, idB []byte, wi
 		// STEP: A computes X
 		p.Vpwᵤ, p.Vpwᵥ = p.curve.ScalarMult(p.Vᵤ, p.Vᵥ, p.Pw)
 		p.Upwᵤ, p.Upwᵥ = p.curve.ScalarMult(p.Uᵤ, p.Uᵥ, p.Pw)
-		p.Aα = make([]byte, 32) // randomly generated secret
-		_, err = rand.Read(p.Aα)
+		p.Aα, err = randomSecret(p.curve, rand.Reader)
 		if err != nil {
 			return
 		}
@@ -369,8 +397,10 @@ func (p *Pake) Update(qBytes []byte) (err error) {
 		// STEP: B computes Y
 		p.Vpwᵤ, p.Vpwᵥ = p.curve.ScalarMult(p.Vᵤ, p.Vᵥ, p.Pw)
 		p.Upwᵤ, p.Upwᵥ = p.curve.ScalarMult(p.Uᵤ, p.Uᵥ, p.Pw)
-		p.Aα = make([]byte, 32) // randomly generated secret
-		rand.Read(p.Aα)
+		p.Aα, err = randomSecret(p.curve, rand.Reader)
+		if err != nil {
+			return
+		}
 		p.Aαᵤ, p.Aαᵥ = p.curve.ScalarBaseMult(p.Aα)
 		p.Yᵤ, p.Yᵥ = p.curve.Add(p.Vpwᵤ, p.Vpwᵥ, p.Aαᵤ, p.Aαᵥ) // "Y"
 		// STEP: B computes Z
